@@ -8,9 +8,9 @@
 	},
 	"id": "baconmania.animated-icons",
 	"name": "Animated Icons",
-	"version": "v1.0.1",
+	"version": "v1.0.0",
 	"developer": "BaconMania",
-	"description": "use gifs as icons!",
+	"description": "Animated icon support for Geometry Dash",
 	"resources": {
 		"files": ["resources/third-party-licenses.txt"]
 	},
