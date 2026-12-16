@@ -67,3 +67,6 @@ build-*/
 /build-ios
 /build-win
 /build-macos
+/output
+/venv
+*.gdi

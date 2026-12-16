@@ -10,7 +10,10 @@ set(CMAKE_CXX_VISIBILITY_PRESET hidden)
 
 project(AnimatedIcons VERSION 1.0.0)
 
-add_library(${PROJECT_NAME} SHARED src/main.cpp src/Gif.cpp)
+add_library(${PROJECT_NAME} SHARED
+    src/main.cpp src/Gif.cpp src/Atlas.cpp src/Gdi.cpp
+    src/EditorImport.cpp src/EditorAtlas.cpp
+)
 
 if (NOT DEFINED ENV{GEODE_SDK})
     message(FATAL_ERROR "Unable to find Geode SDK! Please define GEODE_SDK environment variable to point to Geode")
@@ -19,15 +22,6 @@ else()
 endif()
 
 include(FetchContent)
-if (NOT GEODE_BINDINGS_REPO_PATH AND NOT DEFINED ENV{GEODE_BINDINGS_REPO_PATH})
-    FetchContent_Declare(geode_bindings
-        GIT_REPOSITORY https://github.com/geode-sdk/bindings.git
-        GIT_TAG 7f6c2a75742856de88dad354e576dcff8a28e881
-        SOURCE_SUBDIR bindings
-    )
-    FetchContent_MakeAvailable(geode_bindings)
-    set(GEODE_BINDINGS_REPO_PATH "${geode_bindings_SOURCE_DIR}")
-endif()
 option(SKIP_BUILDING_CODEGEN "Use the prebuilt Geode Codegen" OFF)
 add_subdirectory($ENV{GEODE_SDK} ${CMAKE_CURRENT_BINARY_DIR}/geode)
 
@@ -39,7 +33,47 @@ FetchContent_Declare(stb
     GIT_REPOSITORY https://github.com/nothings/stb.git
     GIT_TAG 6b5799bae8a1fe3792691ef4b72ae26434c3e799
 )
-FetchContent_MakeAvailable(giflib stb)
+FetchContent_Declare(libwebp
+    GIT_REPOSITORY https://github.com/webmproject/libwebp.git
+    GIT_TAG a4d7a715337ded4451fec90ff8ce79728e04126c
+)
+FetchContent_Declare(pugixml
+    GIT_REPOSITORY https://github.com/zeux/pugixml.git
+    GIT_TAG db78afc2b7d8f043b4bc6b185635d949ea2ed2a8
+)
+FetchContent_Declare(miniz
+    GIT_REPOSITORY https://github.com/richgel999/miniz.git
+    GIT_TAG 293d4db1b7d0ffee9756d035b9ac6f7431ef8492
+    SOURCE_SUBDIR no-cmake-project
+)
+FetchContent_MakeAvailable(giflib stb miniz)
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/miniz_export.h" "#pragma once\n#define MINIZ_EXPORT\n")
+add_library(animated_icons_miniz STATIC
+    ${miniz_SOURCE_DIR}/miniz.c ${miniz_SOURCE_DIR}/miniz_tinfl.c
+    ${miniz_SOURCE_DIR}/miniz_tdef.c ${miniz_SOURCE_DIR}/miniz_zip.c)
+set_target_properties(animated_icons_miniz PROPERTIES POSITION_INDEPENDENT_CODE ON C_VISIBILITY_PRESET hidden)
+target_include_directories(animated_icons_miniz PUBLIC ${miniz_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR})
+target_compile_definitions(animated_icons_miniz PUBLIC MINIZ_NO_STDIO MINIZ_NO_ZLIB_COMPATIBLE_NAMES MINIZ_NO_ARCHIVE_WRITING_APIS)
+function(add_xml_dependency)
+    set(BUILD_SHARED_LIBS OFF)
+    set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+    FetchContent_MakeAvailable(pugixml)
+endfunction()
+add_xml_dependency()
+# Geometry Dash already exports an older pugixml; isolate our parser's symbols.
+target_compile_definitions(pugixml-static PRIVATE pugi=animated_icons_pugi)
+set_source_files_properties(src/Atlas.cpp PROPERTIES COMPILE_DEFINITIONS pugi=animated_icons_pugi SKIP_PRECOMPILE_HEADERS ON)
+
+function(add_webp_dependency)
+    set(BUILD_SHARED_LIBS OFF)
+    set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+    foreach(option ANIM_UTILS CWEBP DWEBP GIF2WEBP IMG2WEBP VWEBP WEBPINFO WEBPMUX EXTRAS)
+        set(WEBP_BUILD_${option} OFF CACHE BOOL "Disable unused libwebp components" FORCE)
+    endforeach()
+    set(WEBP_BUILD_LIBWEBPMUX ON CACHE BOOL "Build WebP animation encoder" FORCE)
+    FetchContent_MakeAvailable(libwebp)
+endfunction()
+add_webp_dependency()
 
 add_library(animated_icons_giflib STATIC
     ${giflib_SOURCE_DIR}/dgif_lib.c
@@ -51,8 +85,11 @@ set_target_properties(animated_icons_giflib PROPERTIES
     C_VISIBILITY_PRESET hidden
     POSITION_INDEPENDENT_CODE ON
 )
+if (WIN32)
+    target_compile_definitions(animated_icons_giflib PRIVATE open=_open close=_close fdopen=_fdopen)
+endif()
 target_include_directories(${PROJECT_NAME} SYSTEM PRIVATE ${giflib_SOURCE_DIR} ${stb_SOURCE_DIR})
-target_link_libraries(${PROJECT_NAME} animated_icons_giflib)
+target_link_libraries(${PROJECT_NAME} animated_icons_giflib animated_icons_miniz webpdemux libwebpmux pugixml)
 
 if (CMAKE_SYSTEM_NAME STREQUAL "iOS" OR IOS)
     target_link_libraries(${PROJECT_NAME} "-framework OpenGLES")

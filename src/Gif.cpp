@@ -6,6 +6,14 @@
 #include <fstream>
 #include <gif_lib.h>
 #include <memory>
+#include <limits>
+#include <webp/demux.h>
+
+#define STBI_ONLY_PNG
+#define STBI_MAX_DIMENSIONS 1024
+#define STB_IMAGE_IMPLEMENTATION
+#define STB_IMAGE_STATIC
+#include <stb_image.h>
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #define STB_IMAGE_WRITE_STATIC
@@ -22,6 +30,7 @@ constexpr int maxFrames = 240;
 constexpr int maxCanvasPixels = 64 * 1024 * 1024;
 constexpr std::array<std::uint8_t, 8> pngSignature{137, 80, 78, 71, 13, 10, 26, 10};
 constexpr std::array<std::uint8_t, 4> gifChunk{'a', 'i', 'G', 'F'};
+constexpr std::array<std::uint8_t, 4> atlasChunk{'a', 'i', 'G', 'A'};
 constexpr std::size_t pngHeaderSize = 33;
 using Pixel = std::array<std::uint8_t, 4>;
 
@@ -36,7 +45,7 @@ void writeBigEndian(Bytes& data, std::uint32_t value) {
     }
 }
 
-std::uint32_t chunkCrc(std::span<const std::uint8_t> data) {
+std::uint32_t chunkCrc(std::span<const std::uint8_t> data, std::span<const std::uint8_t> type) {
     constexpr auto table = [] {
         std::array<std::uint32_t, 256> values{};
         for (std::uint32_t i = 0; i < values.size(); ++i) {
@@ -49,7 +58,7 @@ std::uint32_t chunkCrc(std::span<const std::uint8_t> data) {
         return values;
     }();
     std::uint32_t crc = 0xffffffffu;
-    for (auto byte : gifChunk) {
+    for (auto byte : type) {
         crc = table[(crc ^ byte) & 255] ^ (crc >> 8);
     }
     for (auto byte : data) {
@@ -136,37 +145,37 @@ bool drawImage(GifFileType* file, const GraphicsControlBlock& control, std::span
     return true;
 }
 }
-Result<Bytes> readGif(const std::filesystem::path& path) {
+Result<Bytes> readAnimation(const std::filesystem::path& path) {
     std::ifstream input(path, std::ios::binary | std::ios::ate);
-    if (!input) return Err("The selected GIF could not be opened.");
+    if (!input) return Err("selected animation couldn't be opened");
     auto size = input.tellg();
     if (size < 6 || size > static_cast<std::streamoff>(maxFileSize)) {
-        return Err("Choose a GIF no larger than 8 MiB.");
+        return Err("animation must be smaller than 8mb");
     }
     Bytes bytes(static_cast<std::size_t>(size));
     input.seekg(0);
     if (!input.read(reinterpret_cast<char*>(bytes.data()), bytes.size())) {
-        return Err("The selected GIF could not be read.");
+        return Err("animation is unreadable");
     }
     return Ok(std::move(bytes));
 }
 
-Result<Animation> decodeGif(std::span<const std::uint8_t> gif, int side) {
+static Result<Animation> decodeGif(std::span<const std::uint8_t> gif, int side) {
     if (gif.size() < 6 || (std::memcmp(gif.data(), "GIF87a", 6) != 0 &&
                           std::memcmp(gif.data(), "GIF89a", 6) != 0)) {
-        return Err("this file isnt a GIF yo");
+        return Err("this file isnt a gif yo");
     }
 
     auto close = [](GifFileType* file) { DGifCloseFile(file, nullptr); };
     std::unique_ptr<GifFileType, decltype(close)> file(DGifOpen(&gif, readFromMemory, nullptr), close);
-    if (!file) return Err("your GIF is damaged, the header is screwed up");
+    if (!file) return Err("your gif is damaged, the header is screwed up");
     auto width = file->SWidth;
     auto height = file->SHeight;
     if (width <= 0 || height <= 0 || width > maxDimension || height > maxDimension) {
-        return Err("your GIF is too large, max size is 1024x1024");
+        return Err("your gif is too large, max size is 1024x1024");
     }
 
-    Animation animation{side, {}, {}};
+    Animation animation{side ? side : width, side ? side : height, {}, {}};
     std::vector<Pixel> canvas(width * height);
     std::vector<Pixel> previous;
     Pixel background{};
@@ -179,35 +188,37 @@ Result<Animation> decodeGif(std::span<const std::uint8_t> gif, int side) {
     for (;;) {
         GifRecordType record;
         if (DGifGetRecordType(file.get(), &record) == GIF_ERROR) {
-            return Err("your GIF is damaged, the frames stopped coming and the frames stopped coming, fed to the rules and I hit the ground running");
+            return Err("your gif is damaged, the frames stopped coming and the frames stopped coming, fed to the rules and I hit the ground running");
         }
         if (record == TERMINATE_RECORD_TYPE) break;
         if (record == EXTENSION_RECORD_TYPE) {
-            if (!readExtension(file.get(), control)) return Err("your GIF is damaged, an extension is screwed up");
+            if (!readExtension(file.get(), control)) return Err("your gif is damaged, an extension is screwed up");
             continue;
         }
         if (record != IMAGE_DESC_RECORD_TYPE || DGifGetImageHeader(file.get()) == GIF_ERROR) {
-            return Err("your GIF is damaged, a frame header is screwed up");
+            return Err("your gif is damaged, a frame header is screwed up");
         }
 
         auto frameCount = animation.frameEnds.size() + 1;
-        if (frameCount > maxFrames || frameCount * canvas.size() > maxCanvasPixels) {
-            return Err("your GIF has too many frames for its size. either shorten it or lower the resolution");
+        if (frameCount > maxFrames || frameCount * canvas.size() > maxCanvasPixels ||
+            frameCount * static_cast<std::size_t>(animation.width) * animation.height * 4 > 64 * 1024 * 1024) {
+            return Err("your gif has too many frames for its size. either shorten it or lower the resolution");
         }
         auto& image = file->Image;
         if (image.Width <= 0 || image.Height <= 0 || image.Left + image.Width > width ||
             image.Top + image.Height > height) {
-            return Err("your GIF is damaged, one or more frames extend outsie of the GIF's canvas");
+            return Err("your gif is damaged, one or more frames extend outside of the gif's canvas");
         }
 
         auto fill = control.TransparentColor == NO_TRANSPARENT_COLOR ? background : Pixel{};
         if (frameCount == 1) std::ranges::fill(canvas, fill);
         if (control.DisposalMode == DISPOSE_PREVIOUS) previous = canvas;
-        if (!drawImage(file.get(), control, canvas)) return Err("your GIF is damaged, one or more frames could not be decoded");
+        if (!drawImage(file.get(), control, canvas)) return Err("your gif is damaged, one or more frames could not be decoded");
 
         auto frameStart = animation.pixels.size();
-        animation.pixels.resize(frameStart + side * side * 4);
-        fitFrame(canvas, width, height, side, animation.pixels.data() + frameStart);
+        animation.pixels.resize(frameStart + animation.width * animation.height * 4);
+        if (side) fitFrame(canvas, width, height, side, animation.pixels.data() + frameStart);
+        else std::memcpy(animation.pixels.data() + frameStart, canvas.data(), canvas.size() * sizeof(Pixel));
         duration += control.DelayTime > 0 ? control.DelayTime * 10 : 100;
         animation.frameEnds.push_back(duration);
 
@@ -221,16 +232,111 @@ Result<Animation> decodeGif(std::span<const std::uint8_t> gif, int side) {
         control = {0, false, 0, NO_TRANSPARENT_COLOR};
     }
 
-    if (animation.frameEnds.size() < 2) return Err("your GIF must have at least two frames");
+    if (animation.frameEnds.size() < 2) return Err("your gif must have at least two frames");
     return Ok(std::move(animation));
 }
 
-Bytes readEmbeddedGif(const std::filesystem::path& png) {
+static Result<Animation> decodeWebP(std::span<const std::uint8_t> bytes, int side, bool allowSingleFrame) {
+    WebPData data{bytes.data(), bytes.size()};
+    std::unique_ptr<WebPDemuxer, decltype(&WebPDemuxDelete)> demux(WebPDemux(&data), WebPDemuxDelete);
+    if (!demux) return Err("webp animation is damaged");
+    auto width = WebPDemuxGetI(demux.get(), WEBP_FF_CANVAS_WIDTH);
+    auto height = WebPDemuxGetI(demux.get(), WEBP_FF_CANVAS_HEIGHT);
+    auto count = WebPDemuxGetI(demux.get(), WEBP_FF_FRAME_COUNT);
+    if (!width || !height || width > maxDimension || height > maxDimension) {
+        return Err("webp is too big");
+    }
+    if (count < (allowSingleFrame ? 1u : 2u) || count > maxFrames) return Err("webp is too long");
+    auto outWidth = side ? side : static_cast<int>(width);
+    auto outHeight = side ? side : static_cast<int>(height);
+    if (std::size_t(count) * width * height > maxCanvasPixels ||
+        std::size_t(count) * outWidth * outHeight * 4 > 64 * 1024 * 1024) {
+        return Err("webp has too many frames");
+    }
+    WebPIterator iterator{};
+    if (!WebPDemuxGetFrame(demux.get(), 1, &iterator)) return Err("webp is damaged");
+    std::int64_t duration = 0;
+    do {
+        duration += iterator.duration > 0 ? iterator.duration : 100;
+    } while (WebPDemuxNextFrame(&iterator));
+    WebPDemuxReleaseIterator(&iterator);
+    if (duration > std::numeric_limits<int>::max()) return Err("webp is too long");
+
+    WebPAnimDecoderOptions options{};
+    if (!WebPAnimDecoderOptionsInit(&options)) return Err("webp decoder couldn't start");
+    options.color_mode = MODE_RGBA;
+    std::unique_ptr<WebPAnimDecoder, decltype(&WebPAnimDecoderDelete)> decoder(
+        WebPAnimDecoderNew(&data, &options), WebPAnimDecoderDelete);
+    if (!decoder) return Err("webp animation could not be decoded");
+    Animation animation{outWidth, outHeight, {}, {}};
+    animation.pixels.reserve(std::size_t(count) * outWidth * outHeight * 4);
+    int previousTimestamp = 0;
+    int adjustedTimestamp = 0;
+    while (WebPAnimDecoderHasMoreFrames(decoder.get())) {
+        std::uint8_t* pixels = nullptr;
+        int timestamp = 0;
+        if (!WebPAnimDecoderGetNext(decoder.get(), &pixels, &timestamp) || timestamp < previousTimestamp) {
+            return Err("A WebP frame could not be decoded.");
+        }
+        auto delay = timestamp - previousTimestamp;
+        previousTimestamp = timestamp;
+        adjustedTimestamp += delay > 0 ? delay : 100;
+        auto start = animation.pixels.size();
+        animation.pixels.resize(start + std::size_t(outWidth) * outHeight * 4);
+        if (side) {
+            std::vector<Pixel> canvas(std::size_t(width) * height);
+            std::memcpy(canvas.data(), pixels, canvas.size() * sizeof(Pixel));
+            fitFrame(canvas, width, height, side, animation.pixels.data() + start);
+        } else {
+            std::memcpy(animation.pixels.data() + start, pixels, std::size_t(width) * height * 4);
+        }
+        animation.frameEnds.push_back(adjustedTimestamp);
+    }
+    if (animation.frameEnds.size() != count) return Err("webp is missing frames");
+    return Ok(std::move(animation));
+}
+
+static Result<Animation> decodePng(std::span<const std::uint8_t> bytes, int side) {
+    int width = 0, height = 0, channels = 0;
+    if (bytes.size() > maxFileSize || !stbi_info_from_memory(bytes.data(), static_cast<int>(bytes.size()), &width, &height, &channels)) {
+        return Err("png is damaged");
+    }
+    if (width <= 0 || height <= 0 || width > maxDimension || height > maxDimension) {
+        return Err("png is too big");
+    }
+    std::unique_ptr<unsigned char, decltype(&stbi_image_free)> pixels(
+        stbi_load_from_memory(bytes.data(), static_cast<int>(bytes.size()), &width, &height, &channels, 4), stbi_image_free);
+    if (!pixels) return Err("png is damaged");
+    auto outputWidth = side ? side : width;
+    auto outputHeight = side ? side : height;
+    Animation animation{outputWidth, outputHeight, Bytes(std::size_t(outputWidth) * outputHeight * 4), {100}};
+    if (side) {
+        std::vector<Pixel> canvas(std::size_t(width) * height);
+        std::memcpy(canvas.data(), pixels.get(), canvas.size() * sizeof(Pixel));
+        fitFrame(canvas, width, height, side, animation.pixels.data());
+    } else {
+        std::memcpy(animation.pixels.data(), pixels.get(), animation.pixels.size());
+    }
+    return Ok(std::move(animation));
+}
+
+Result<Animation> decodeAnimation(std::span<const std::uint8_t> bytes, int side, bool allowSingleFrame) {
+    if (bytes.size() >= pngSignature.size() && std::ranges::equal(pngSignature, bytes.first(pngSignature.size()))) {
+        if (!allowSingleFrame) return Err("png's are only allowed inside of GDI's");
+        return decodePng(bytes, side);
+    }
+    if (bytes.size() >= 12 && std::memcmp(bytes.data(), "RIFF", 4) == 0 &&
+        std::memcmp(bytes.data() + 8, "WEBP", 4) == 0) return decodeWebP(bytes, side, allowSingleFrame);
+    return decodeGif(bytes, side);
+}
+
+EmbeddedGif readEmbeddedGif(const std::filesystem::path& png) {
     std::ifstream input(png, std::ios::binary);
     std::array<std::uint8_t, pngHeaderSize + 8> header{};
     if (!input.read(reinterpret_cast<char*>(header.data()), header.size()) ||
         !std::ranges::equal(pngSignature, std::span(header).first(pngSignature.size())) ||
-        !std::ranges::equal(gifChunk, std::span(header).last(gifChunk.size()))) {
+        (!std::ranges::equal(gifChunk, std::span(header).last(gifChunk.size())) &&
+         !std::ranges::equal(atlasChunk, std::span(header).last(atlasChunk.size())))) {
         return {};
     }
 
@@ -240,38 +346,42 @@ Bytes readEmbeddedGif(const std::filesystem::path& png) {
     std::array<std::uint8_t, 4> crc{};
     if (!input.read(reinterpret_cast<char*>(gif.data()), gif.size()) ||
         !input.read(reinterpret_cast<char*>(crc.data()), crc.size()) ||
-        chunkCrc(gif) != readBigEndian(crc.data())) {
+        chunkCrc(gif, std::span(header).last(4)) != readBigEndian(crc.data())) {
         return {};
     }
-    return gif;
+    return {std::move(gif), std::ranges::equal(atlasChunk, std::span(header).last(4))};
 }
 
-Result<Bytes> makeIconPng(const Animation& source, int side, std::span<const std::uint8_t> gif) {
-    auto atlasSize = side + atlasPadding;
-    Bytes atlas(atlasSize * atlasSize * 4);
+Result<Bytes> makeIconPng(const Animation& source, int side, std::span<const std::uint8_t> gif, bool layered) {
+    auto atlasWidth = layered ? source.width : side + atlasPadding;
+    auto atlasHeight = layered ? source.height : side + atlasPadding;
+    Bytes atlas(atlasWidth * atlasHeight * 4);
     auto first = source.frame(0);
-    for (int y = 0; y < side; ++y) {
-        auto sourceY = ((2 * y + 1) * source.side) / (2 * side);
+    if (layered) std::ranges::copy(first, atlas.begin());
+    else for (int y = 0; y < side; ++y) {
+        auto sourceY = ((2 * y + 1) * source.height) / (2 * side);
         for (int x = 0; x < side; ++x) {
-            auto sourceX = ((2 * x + 1) * source.side) / (2 * side);
-            auto pixel = first.subspan((sourceY * source.side + sourceX) * 4, 4);
-            std::ranges::copy(pixel, atlas.begin() + (y * atlasSize + x) * 4);
+            auto sourceX = ((2 * x + 1) * source.width) / (2 * side);
+            auto pixel = first.subspan((sourceY * source.width + sourceX) * 4, 4);
+            std::ranges::copy(pixel, atlas.begin() + (y * atlasWidth + x) * 4);
         }
     }
 
     int pngSize = 0;
     std::unique_ptr<unsigned char, decltype(&std::free)> png(
-        stbi_write_png_to_mem(atlas.data(), atlasSize * 4, atlasSize, atlasSize, 4, &pngSize), std::free
+        stbi_write_png_to_mem(atlas.data(), atlasWidth * 4, atlasWidth, atlasHeight, 4, &pngSize), std::free
     );
-    if (!png || pngSize <= pngHeaderSize) return Err("the icon PNG encoding failed");
+    if (!png || pngSize <= pngHeaderSize) return Err("icon png encoding failed");
+    if (gif.empty()) return Ok(Bytes(png.get(), png.get() + pngSize));
 
     Bytes output;
     output.reserve(pngSize + gif.size() + 12);
     output.insert(output.end(), png.get(), png.get() + pngHeaderSize);
     writeBigEndian(output, static_cast<std::uint32_t>(gif.size()));
-    output.insert(output.end(), gifChunk.begin(), gifChunk.end());
+    auto& type = layered ? atlasChunk : gifChunk;
+    output.insert(output.end(), type.begin(), type.end());
     output.insert(output.end(), gif.begin(), gif.end());
-    writeBigEndian(output, chunkCrc(gif));
+    writeBigEndian(output, chunkCrc(gif, type));
     output.insert(output.end(), png.get() + pngHeaderSize, png.get() + pngSize);
     return Ok(std::move(output));
 }
