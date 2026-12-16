@@ -33,9 +33,14 @@ FetchContent_Declare(stb
     GIT_REPOSITORY https://github.com/nothings/stb.git
     GIT_TAG 6b5799bae8a1fe3792691ef4b72ae26434c3e799
 )
+set(libwebp_revision a4d7a715337ded4451fec90ff8ce79728e04126c) # v1.5.0
+if (CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+    # Includes the universal macOS build fix and removes -mno-sse2.
+    set(libwebp_revision 8ca4c43f883d576e810e3b069451ba25a447aff8)
+endif()
 FetchContent_Declare(libwebp
     GIT_REPOSITORY https://github.com/webmproject/libwebp.git
-    GIT_TAG a4d7a715337ded4451fec90ff8ce79728e04126c
+    GIT_TAG ${libwebp_revision}
 )
 FetchContent_Declare(pugixml
     GIT_REPOSITORY https://github.com/zeux/pugixml.git
